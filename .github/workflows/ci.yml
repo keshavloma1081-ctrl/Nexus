@@ -1,0 +1,107 @@
+name: CI
+
+on:
+  push:
+    branches: [main, dev]
+  pull_request:
+    branches: [main]
+
+env:
+  ANTHROPIC_API_KEY: "sk-ant-stub"
+  PYTHON_VERSION: "3.11"
+
+jobs:
+  test:
+    name: Test Suite
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+
+      - name: Install dependencies
+        run: |
+          pip install \
+            anthropic fastapi "uvicorn[standard]" pydantic pydantic-settings \
+            httpx tenacity structlog numpy rich typer \
+            beautifulsoup4 lxml markdownify aiofiles \
+            pytest pytest-asyncio pytest-cov respx freezegun
+
+      - name: Run unit tests
+        run: |
+          python -m pytest tests/unit/ -v --no-header --tb=short --no-cov
+
+      - name: Run integration tests
+        run: |
+          python -m pytest tests/integration/ -v --no-header --tb=short --no-cov
+
+      - name: Smoke test
+        run: |
+          python scripts/smoke_test.py
+
+      - name: Eval dry-run
+        run: |
+          python -m evals.harness --dry-run
+
+  lint:
+    name: Import check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - name: Install
+        run: pip install anthropic fastapi pydantic pydantic-settings httpx tenacity structlog numpy beautifulsoup4 lxml
+      - name: Check imports
+        run: |
+          ANTHROPIC_API_KEY=sk-ant-stub python -c "
+          from nexus.core.registry import build_registry
+          from nexus.core.context import ContextWindow
+          from nexus.core.errors import NexusError
+          from nexus.agents.orchestrator import Orchestrator
+          from nexus.agents.subagent import run_subagent
+          from nexus.agents.parallel import spawn_parallel_subagents
+          reg = build_registry()
+          assert len(reg) >= 50, f'Expected 50+ tools, got {len(reg)}'
+          assert len(reg.by_namespace()) >= 4
+          print(f'OK: {len(reg)} tools, {len(reg.by_namespace())} namespaces')
+          "
+
+  registry-audit:
+    name: Registry Audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - name: Install
+        run: pip install anthropic pydantic pydantic-settings structlog numpy
+      - name: Audit registry completeness
+        run: |
+          ANTHROPIC_API_KEY=sk-ant-stub python -c "
+          from nexus.core.registry import build_registry
+          reg = build_registry()
+          tools = reg.anthropic_tools()
+          
+          # Every tool must have name, description, input_schema
+          for t in tools:
+              assert 'name' in t, f'Missing name: {t}'
+              assert 'description' in t, f'Missing description: {t[\"name\"]}'
+              assert 'input_schema' in t, f'Missing input_schema: {t[\"name\"]}'
+              assert len(t['description']) > 20, f'Description too short: {t[\"name\"]}'
+          
+          # Namespace requirements
+          ns = reg.by_namespace()
+          required = {'web', 'document', 'memory', 'analysis', 'export', 'orchestration'}
+          missing = required - set(ns.keys())
+          assert not missing, f'Missing namespaces: {missing}'
+          
+          print(f'Registry audit passed: {len(tools)} tools')
+          for name, specs in ns.items():
+              print(f'  {name}: {len(specs)} tools')
+          "

@@ -1714,8 +1714,54 @@ _TOOL_DEFINITIONS: list[dict[str, Any]] = [
         "handler_fn": "request_human_input",
         "timeout_seconds": 300.0,
     },
+    # ── Additional orchestration tools ────────────────────────────────────────
+    {
+        "name": "orchestration.spawn_parallel",
+        "namespace": "orchestration",
+        "description": (
+            "Spawn multiple subagents in PARALLEL using asyncio.gather. "
+            "Each sub-question gets its own isolated subagent. "
+            "Up to 3 concurrent subagents by default. Use when sub-questions "
+            "are independent and can be investigated simultaneously. "
+            "Returns merged findings from all subagents."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "sub_questions": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "List of independent sub-questions to research in parallel",
+                },
+                "allowed_tools": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Tool names each subagent may use",
+                },
+                "max_concurrent": {
+                    "type": "integer",
+                    "default": 3,
+                    "description": "Max simultaneous subagents",
+                },
+            },
+            "required": ["sub_questions"],
+        },
+        "output_schema": {
+            "type": "object",
+            "properties": {
+                "task_count": {"type": "integer"},
+                "succeeded": {"type": "integer"},
+                "merged_findings": {"type": "array"},
+                "all_sources": {"type": "array"},
+                "elapsed_seconds": {"type": "number"},
+            },
+        },
+        "handler_module": "nexus.agents.parallel",
+        "handler_fn": "spawn_parallel_research",
+        "rate_limiter": "anthropic",
+        "timeout_seconds": 300.0,
+    },
 ]
-
 
 def build_registry() -> ToolRegistry:
     """Instantiate and populate the global tool registry."""
