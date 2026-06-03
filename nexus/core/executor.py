@@ -1,21 +1,17 @@
 """
 Tool executor: the single dispatch point for all tool calls.
 
-Every tool call, regardless of which namespace or handler, flows
-through execute(). This gives us:
-
-  - Uniform observability (structured logs + OTel spans)
+Every tool call flows through execute(). This gives us:
+  - Uniform observability (structured logs)
   - Rate-limit acquisition before the call
   - Timeout enforcement via asyncio.wait_for
+  - Input schema validation (violations logged; session continues)
   - Typed error wrapping (raw exceptions → NexusError subclasses)
-  - Input/output schema validation (violations logged, not raised,
-    so a schema mismatch doesn't abort a long session)
   - Call accounting (feeds into context manager + session status)
 """
 from __future__ import annotations
 
 import asyncio
-import json
 import time
 import uuid
 from typing import Any
@@ -23,10 +19,8 @@ from typing import Any
 from nexus.core.errors import (
     NexusError,
     ToolError,
-    ToolInputError,
     ToolTimeoutError,
     MaxToolCallsExceeded,
-    NetworkError,
 )
 from nexus.core.logging import bind_tool, get_logger
 from nexus.core.rate_limiter import get_limiter
@@ -35,12 +29,39 @@ from nexus.core.registry import ToolRegistry, ToolSpec
 log = get_logger(__name__)
 
 
+def _validate_against_schema(
+    data: dict[str, Any], schema: dict[str, Any], label: str
+) -> list[str]:
+    """
+    Validate data against a JSON Schema dict.
+    Returns a list of violation strings (empty = valid).
+    Uses jsonschema if available; falls back to required-fields-only check.
+    """
+    violations: list[str] = []
+    try:
+        import jsonschema  # type: ignore
+        try:
+            jsonschema.validate(data, schema)
+        except jsonschema.ValidationError as exc:
+            violations.append(f"{label}: {exc.message}")
+        except jsonschema.SchemaError as exc:
+            violations.append(f"{label} schema error: {exc.message}")
+    except ImportError:
+        # jsonschema not installed — fall back to required-fields check only
+        required = schema.get("required", [])
+        for field in required:
+            if field not in data:
+                violations.append(f"{label}: required field '{field}' missing")
+    return violations
+
+
 class ExecutorStats:
     """Lightweight counters; one instance per session."""
 
     def __init__(self) -> None:
         self.total_calls: int = 0
         self.failed_calls: int = 0
+        self.schema_violations: int = 0
         self.tool_call_counts: dict[str, int] = {}
 
     def record(self, tool_name: str, *, success: bool) -> None:
@@ -55,6 +76,7 @@ class ExecutorStats:
         return {
             "total_calls": self.total_calls,
             "failed_calls": self.failed_calls,
+            "schema_violations": self.schema_violations,
             "success_rate": (
                 round((self.total_calls - self.failed_calls) / self.total_calls, 3)
                 if self.total_calls
@@ -72,9 +94,10 @@ class ToolExecutor:
 
     Parameters
     ----------
-    registry:       ToolRegistry with all 50+ tools
-    max_tool_calls: hard ceiling; raises MaxToolCallsExceeded if hit
-    stats:          optional pre-existing stats object (useful for subagents)
+    registry:        ToolRegistry with all tools
+    max_tool_calls:  hard ceiling; raises MaxToolCallsExceeded if hit
+    stats:           optional pre-existing stats object (useful for subagents)
+    validate_inputs: if True, validate tool inputs against input_schema
     """
 
     def __init__(
@@ -82,20 +105,20 @@ class ToolExecutor:
         registry: ToolRegistry,
         max_tool_calls: int = 150,
         stats: ExecutorStats | None = None,
+        validate_inputs: bool = True,
     ) -> None:
         self._registry = registry
         self._max_tool_calls = max_tool_calls
         self.stats: ExecutorStats = stats or ExecutorStats()
+        self._validate_inputs = validate_inputs
         self._session_start = time.monotonic()
 
     async def execute(self, tool_name: str, tool_input: dict[str, Any]) -> Any:
         """
         Execute a tool by name with the given input dict.
-
-        Returns the tool's output on success.
+        Returns the tool output on success.
         Raises NexusError subclasses on failure.
         """
-        # Hard ceiling check
         if self.stats.total_calls >= self._max_tool_calls:
             raise MaxToolCallsExceeded(
                 f"Session hit the hard ceiling of {self._max_tool_calls} tool calls",
@@ -115,13 +138,31 @@ class ToolExecutor:
         spec: ToolSpec = self._registry.get(tool_name)
         t0 = time.monotonic()
 
+        # ── Input schema validation ────────────────────────────────────────────
+        if self._validate_inputs and spec.input_schema:
+            violations = _validate_against_schema(
+                tool_input, spec.input_schema, label=f"{tool_name}.input"
+            )
+            if violations:
+                self.stats.schema_violations += 1
+                for v in violations:
+                    log.warning(
+                        "tool.schema_violation",
+                        violation=v,
+                        tool=tool_name,
+                        call_id=call_id,
+                    )
+                # Log but don't abort — a schema mismatch should not crash a
+                # long-running session; the model should receive the error via
+                # tool_result is_error=True from the orchestrator.
+
         try:
-            # Rate limiting
+            # ── Rate limiting ──────────────────────────────────────────────────
             if spec.rate_limiter:
                 limiter = get_limiter(spec.rate_limiter)
                 await limiter.acquire()
 
-            # Execute with timeout
+            # ── Execute with timeout ───────────────────────────────────────────
             result = await asyncio.wait_for(
                 spec.call(**tool_input),
                 timeout=spec.timeout_seconds,
