@@ -12,3 +12,6 @@ artifacts/
 .nexus_sessions/
 .venv/
 venv/
+nexus/memories_*.json
+.nexus_sessions/
+artifacts/
