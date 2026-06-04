@@ -290,7 +290,8 @@ def summarise_trace(path: str | pathlib.Path) -> dict[str, Any]:
 
     tool_counts: dict[str, int] = {}
     for tc in tool_calls:
-        name = tc.get("tool", "unknown")
+        # Flat schema: tool name is at top level
+        name = tc.get("tool", tc.get("data", {}).get("tool", "unknown"))
         tool_counts[name] = tool_counts.get(name, 0) + 1
 
     return {
